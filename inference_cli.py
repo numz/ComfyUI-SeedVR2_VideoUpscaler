@@ -587,7 +587,7 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
     
     # Save single image
     os.makedirs(Path(output_path).parent, exist_ok=True)
-    frame_np = (result[0].cpu().numpy() * 255.0).astype(np.uint8)
+    frame_np = (result[0].float().cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
     _save_image_bgr(frame_np, output_path)
     
     debug.log(f"Output saved to: {output_path}", category="file", force=True)
@@ -596,26 +596,27 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
 
 def _read_frames_from_cap(cap: cv2.VideoCapture, max_frames: int) -> Optional[torch.Tensor]:
     """
-    Read up to max_frames from an already-open VideoCapture.
-    
-    Args:
-        cap: An already opened cv2.VideoCapture instance
-        max_frames: Maximum number of frames to read in this call
-    
-    Returns:
-        Tensor [T, H, W, C] float32 [0,1], or None if no frames available
+    Read up to max_frames from an already-open VideoCapture directly into a
+    pre-allocated float16 tensor [T, H, W, C] in [0,1] (eliminates 22GB+ float32
+    list + np.stack peak RAM spikes on long streaming chunks).
     """
-    frames = []
+    buf: Optional[torch.Tensor] = None
+    count = 0
+    inv255 = 1.0 / 255.0
     for _ in range(max_frames):
         ret, frame = cap.read()
         if not ret:
             break
-        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        frames.append(frame)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        if buf is None:
+            h, w, c = rgb.shape
+            buf = torch.empty((max_frames, h, w, c), dtype=torch.float16)
+        buf[count].copy_(torch.from_numpy(rgb).to(torch.float16).mul_(inv255))
+        count += 1
     
-    if not frames:
+    if buf is None or count == 0:
         return None
-    return torch.from_numpy(np.stack(frames)).to(torch.float32)
+    return buf[:count] if count < max_frames else buf
 
 
 def _stream_video_chunks(
@@ -760,8 +761,7 @@ def save_frames_to_video(
     Raises:
         ValueError: If video writer cannot be initialized
     """
-    frames_np = (frames_tensor.cpu().numpy() * 255.0).astype(np.uint8)
-    T, H, W, C = frames_np.shape
+    T, H, W, C = frames_tensor.shape
     
     if writer is None:
         debug.log(f"Saving {T} frames to video: {output_path} (backend={video_backend})", category="file")
@@ -774,8 +774,10 @@ def save_frames_to_video(
         if not writer.isOpened():
             raise ValueError(f"Cannot create video writer for: {output_path}")
     
-    for i, frame in enumerate(frames_np):
-        frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+    # Convert frame-by-frame (~6 MB peak) instead of full-chunk float32*255 (14+ GB peak)
+    for i in range(T):
+        frame_u8 = (frames_tensor[i].float().cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
+        frame_bgr = cv2.cvtColor(frame_u8, cv2.COLOR_RGB2BGR)
         writer.write(frame_bgr)
         if debug.enabled and (i + 1) % 100 == 0:
             debug.log(f"Written {i + 1}/{T} frames", category="file")
@@ -793,30 +795,21 @@ def save_frames_to_image(
     Save frames tensor as sequential PNG image files.
     
     Each frame saved as {base_name}_{index:0Nd}.png with zero-padded indices.
-    Converts Float32 [0,1] to uint8 [0,255] and RGB(A) to BGR(A) for OpenCV.
-    
-    Args:
-        frames_tensor: Frames in format [T, H, W, C], Float32, range [0,1]
-        output_dir: Directory to save PNG files (created if doesn't exist)
-        base_name: Base name for output files (e.g., "frame" → "frame_00000.png")
-        start_index: Starting index for filenames (for streaming continuation)
-    
-    Returns:
-        Number of frames saved
+    Converts Float16/BF16/Float32 [0,1] to uint8 [0,255] frame-by-frame (~6 MB peak).
     """
     os.makedirs(output_dir, exist_ok=True)
     
-    frames_np = (frames_tensor.cpu().numpy() * 255.0).astype(np.uint8)
-    total = frames_np.shape[0]
+    total = frames_tensor.shape[0]
     
     if start_index == 0:
         debug.log(f"Saving {total} frames as PNGs to directory: {output_dir}", category="file")
     digits = 6  # Supports up to 999,999 frames (~11.5 hours at 24fps)
 
-    for idx, frame in enumerate(frames_np):
+    for idx in range(total):
+        frame_u8 = (frames_tensor[idx].float().cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
         filename = f"{base_name}_{start_index + idx:0{digits}d}.png"
         file_path = os.path.join(output_dir, filename)
-        _save_image_bgr(frame, file_path)
+        _save_image_bgr(frame_u8, file_path)
         if debug.enabled and (idx + 1) % 100 == 0:
             debug.log(f"Saved {idx + 1}/{total} images", category="file")
 
@@ -1001,13 +994,21 @@ def _process_frames_core(
         batch_size=args.batch_size
     )
     
-    result_tensor = ctx['final_video']
+    # Pop final_video and immediately flush transient tensors from runner_cache['ctx']
+    # so 5-15GB of chunk buffers never linger across yield / video encoding / next chunk!
+    result_tensor = ctx.pop('final_video')
+    _keys_to_keep = {'dit_device', 'vae_device', 'dit_offload_device',
+                     'vae_offload_device', 'tensor_offload_device', 'compute_dtype'}
+    for _k in list(ctx.keys()):
+        if _k not in _keys_to_keep:
+            del ctx[_k]
     
-    # Convert to CPU and compatible dtype
+    # Move to CPU without blowing up float16/bfloat16 to double-size float32;
+    # save_frames_to_video/image converts frame-by-frame (~6 MB peak).
     if result_tensor.is_cuda or result_tensor.is_mps:
         result_tensor = result_tensor.cpu()
-    if result_tensor.dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2):
-        result_tensor = result_tensor.to(torch.float32)
+    if result_tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        result_tensor = result_tensor.to(torch.float16)
     
     return result_tensor
 
